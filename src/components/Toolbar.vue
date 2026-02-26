@@ -5,18 +5,7 @@ defineProps({
   loading: { type: Boolean, default: false },
 });
 
-const emit = defineEmits(["download-step", "download-stl", "svg-loaded"]);
-
-function onSvgChange(e) {
-  const file = e.target.files[0];
-  if (!file) return;
-  const reader = new FileReader();
-  reader.onload = (ev) => {
-    emit("svg-loaded", { name: file.name, content: ev.target.result });
-  };
-  reader.readAsText(file);
-  e.target.value = "";
-}
+defineEmits(["download-step", "download-stl"]);
 </script>
 
 <template>
@@ -25,11 +14,6 @@ function onSvgChange(e) {
     <button :disabled="loading" @click="$emit('download-stl')">Download STL</button>
 
     <div class="divider"></div>
-
-    <label class="btn-upload" title="Load SVG file">
-      Load SVG
-      <input type="file" accept=".svg" @change="onSvgChange" />
-    </label>
 
     <div class="spacer"></div>
 

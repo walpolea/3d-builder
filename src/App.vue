@@ -1,15 +1,37 @@
 <script setup>
-import { ref, toRaw, watch, onMounted, onBeforeUnmount } from "vue";
+import { ref, computed, toRaw, watch, onMounted, onBeforeUnmount } from "vue";
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import WorkerFactory from "./worker.js?worker";
 import LayersPanel from "./components/LayersPanel.vue";
+import ShapesPanel from "./components/ShapesPanel.vue";
+import OperationsPanel from "./components/OperationsPanel.vue";
+import SvgPanel from "./components/SvgPanel.vue";
+import SpecEditor from "./components/SpecEditor.vue";
 import Toolbar from "./components/Toolbar.vue";
+import { parseSVGString } from "./svgParser.js";
+import { buildShapeLines } from "./shapeLines.js";
 
 // --- State ---
 const canvasEl = ref(null);
 const parts = ref([]);       // [{ name, visible, mesh3d }]
-const svgString = ref(null); // raw SVG text, null = use model defaults
+const svgPaths = ref(null);  // parsed SVG paths [{d, scale}], null if no SVG loaded
+
+// Editable spec state
+const projectName = ref('project');
+const shapes = ref({});
+const operations = ref([]);
+
+const spec = computed(() => ({ shapes: shapes.value, operations: operations.value }));
+
+const shapeIds = computed(() => Object.keys(shapes.value));
+const sketchStates = ref({});
+const objectStates = ref({});
+const derivedShapes = computed(() =>
+  operations.value
+    .filter((op) => op.type === 'cut' || op.type === 'scale')
+    .map((op) => ({ id: op.id }))
+);
 const loading = ref(false);
 const status = ref("Building model…");
 const statusError = ref(false);
@@ -95,12 +117,61 @@ function fitCamera() {
 }
 
 // --- Worker ---
+let worker = null;
+let workerBusy = false;
+let workerQueue = null; // at most one pending request (latest wins)
+let workerResolve = null;
+let workerReject = null;
+
+function getWorker() {
+  if (!worker) {
+    worker = new WorkerFactory();
+    worker.onmessage = ({ data }) => {
+      const res = workerResolve;
+      const rej = workerReject;
+      workerResolve = null;
+      workerReject = null;
+      workerBusy = false;
+      data.ok ? res(data) : rej(new Error(data.error));
+      flushWorkerQueue();
+    };
+    worker.onerror = (e) => {
+      const rej = workerReject;
+      workerResolve = null;
+      workerReject = null;
+      workerBusy = false;
+      worker.terminate();
+      worker = null;
+      rej(new Error(e.message || String(e)));
+      flushWorkerQueue();
+    };
+  }
+  return worker;
+}
+
+function flushWorkerQueue() {
+  if (!workerQueue || workerBusy) return;
+  const { payload, resolve, reject } = workerQueue;
+  workerQueue = null;
+  workerResolve = resolve;
+  workerReject = reject;
+  workerBusy = true;
+  getWorker().postMessage(payload);
+}
+
 function runWorker(payload) {
+  const fullPayload = { ...payload, spec: JSON.parse(JSON.stringify(spec.value)), svgPaths: svgPaths.value ? JSON.parse(JSON.stringify(svgPaths.value)) : null };
   return new Promise((resolve, reject) => {
-    const w = new WorkerFactory();
-    w.onmessage = ({ data }) => { w.terminate(); data.ok ? resolve(data) : reject(new Error(data.error)); };
-    w.onerror = (e) => { w.terminate(); reject(new Error(e.message || String(e))); };
-    w.postMessage({ ...payload, svgString: svgString.value ?? null });
+    if (!workerBusy) {
+      workerResolve = resolve;
+      workerReject = reject;
+      workerBusy = true;
+      getWorker().postMessage(fullPayload);
+    } else {
+      // Discard any previously queued request — only latest matters for preview
+      if (workerQueue) workerQueue.reject(new Error('superseded'));
+      workerQueue = { payload: fullPayload, resolve, reject };
+    }
   });
 }
 
@@ -123,9 +194,11 @@ async function buildPreview(statusMsg = "Building model…") {
       return { name, visible: true, mesh3d };
     });
 
+    applyObjectStates();
     fitCamera();
     setStatus("");
   } catch (e) {
+    if (e.message === 'superseded') return;
     console.error("[buildPreview] error:", e.message);
     setStatus(e.message, true);
   } finally {
@@ -182,21 +255,78 @@ function setStatus(msg, isError = false) {
   statusError.value = isError;
 }
 
+// --- Shape preview lines ---
+let shapeLinesGroup = null;
+
+function updateShapeLines() {
+  if (shapeLinesGroup) {
+    scene.remove(shapeLinesGroup);
+    shapeLinesGroup.traverse((o) => o.geometry?.dispose());
+  }
+  shapeLinesGroup = buildShapeLines(shapes.value, svgPaths.value, operations.value);
+  applySketchStates();
+  scene.add(shapeLinesGroup);
+}
+
+function applySketchStates() {
+  if (!shapeLinesGroup) return;
+  shapeLinesGroup.children.forEach((obj) => {
+    const state = sketchStates.value[obj.name] ?? { visible: true, x: 0, y: 0 };
+    obj.visible = state.visible;
+    obj.position.set(state.x ?? 0, state.y ?? 0, 0);
+  });
+}
+
+watch([shapes, svgPaths, operations], updateShapeLines, { deep: true });
+watch(sketchStates, applySketchStates, { deep: true });
+
 // --- SVG ---
 function onSvgLoaded({ name, content }) {
-  svgString.value = content.replace(/<\?xml[^?]*\?>\s*/i, "");
+  const paths = parseSVGString(content);
+  svgPaths.value = paths;
+
+  // Remove stale SVG-sourced shapes and inject one per loaded path
+  const updated = Object.fromEntries(
+    Object.entries(shapes.value).filter(([, def]) => !def._fromSvg)
+  );
+  paths.forEach((path, i) => {
+    const key = path.id ?? `svg${i}`;
+    updated[key] = { type: 'svg', pathIndex: i, _fromSvg: true };
+  });
+  shapes.value = updated;
+
   buildPreview(`Building SVG frame: ${name}…`);
 }
+
+// Apply object positions without rebuilding
+function applyObjectStates() {
+  parts.value.forEach((part) => {
+    if (!part.mesh3d) return;
+    const state = objectStates.value[part.name] ?? { x: 0, y: 0, z: 0 };
+    part.mesh3d.position.set(state.x ?? 0, state.y ?? 0, state.z ?? 0);
+  });
+}
+
+watch(objectStates, applyObjectStates, { deep: true });
+
+// Rebuild when spec changes (debounced)
+let rebuildTimer = null;
+watch(spec, () => {
+  clearTimeout(rebuildTimer);
+  rebuildTimer = setTimeout(() => buildPreview(), 600);
+}, { deep: true });
 
 // --- Lifecycle ---
 onMounted(() => {
   initThree(canvasEl.value);
+  updateShapeLines();
   buildPreview();
 });
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(animId);
   renderer.dispose();
+  worker?.terminate();
 });
 </script>
 
@@ -204,15 +334,50 @@ onBeforeUnmount(() => {
   <div class="app">
     <header class="app-header">
       <h1>3D Frame Builder</h1>
+      <span class="header-sep"></span>
+      <input
+        v-model="projectName"
+        class="project-name-header"
+        placeholder="Project name"
+        spellcheck="false"
+      />
     </header>
 
     <div class="app-body">
-      <LayersPanel
-        :parts="parts"
-        :loading="loading"
-        @toggle-visibility="toggleVisibility"
-        @download-part="downloadPart"
-      />
+      <div class="sidebar">
+        <ShapesPanel
+          :shapes="shapes"
+          :svg-path-count="svgPaths?.length ?? 0"
+          :derived-shapes="derivedShapes"
+          :sketch-states="sketchStates"
+          @update:shapes="shapes = $event"
+          @update:sketchStates="sketchStates = $event"
+        />
+        <OperationsPanel
+          :operations="operations"
+          :shape-ids="shapeIds"
+          @update:operations="operations = $event"
+        />
+        <SvgPanel @svg-loaded="onSvgLoaded" />
+        <SpecEditor
+          :shapes="shapes"
+          :operations="operations"
+          :svg-paths="svgPaths ?? []"
+          :project-name="projectName"
+          @update:shapes="shapes = $event"
+          @update:operations="operations = $event"
+          @update:svgPaths="svgPaths = $event"
+          @update:projectName="projectName = $event"
+        />
+        <LayersPanel
+          :parts="parts"
+          :loading="loading"
+          :object-states="objectStates"
+          @toggle-visibility="toggleVisibility"
+          @download-part="downloadPart"
+          @update:objectStates="objectStates = $event"
+        />
+      </div>
       <div class="preview-wrap">
         <canvas ref="canvasEl"></canvas>
       </div>
@@ -224,7 +389,6 @@ onBeforeUnmount(() => {
       :loading="loading"
       @download-step="downloadAll('step')"
       @download-stl="downloadAll('stl')"
-      @svg-loaded="onSvgLoaded"
     />
   </div>
 </template>
@@ -250,10 +414,40 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
+.header-sep {
+  width: 1px;
+  height: 1rem;
+  background: #333;
+  margin: 0 0.75rem;
+}
+
+.project-name-header {
+  background: none;
+  border: none;
+  border-bottom: 1px solid transparent;
+  color: #888;
+  font-size: 0.85rem;
+  padding: 0.1rem 0.25rem;
+  outline: none;
+  width: 180px;
+}
+
+.project-name-header::placeholder { color: #444; }
+.project-name-header:hover { border-bottom-color: #333; }
+.project-name-header:focus { border-bottom-color: #555; color: #ccc; }
+
 .app-body {
   display: grid;
-  grid-template-columns: 220px 1fr;
+  grid-template-columns: 260px 1fr;
   overflow: hidden;
+}
+
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  background: #1a1a1a;
+  border-right: 1px solid #333;
+  overflow-y: auto;
 }
 
 .preview-wrap {

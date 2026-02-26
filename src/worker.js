@@ -13,6 +13,25 @@ function init() {
   return ready;
 }
 
+// ─── Op-level cache ───────────────────────────────────────────────────────────
+// Maps opHash → { solid, hash } so unchanged ops are not re-run.
+const opCache = new Map();
+
+function hashString(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = (h * 0x01000193) >>> 0;
+  }
+  return h.toString(36);
+}
+
+function opHash(op, inputHashes) {
+  return hashString(JSON.stringify(op) + '|' + inputHashes.join(','));
+}
+
+// ─── Result helpers ───────────────────────────────────────────────────────────
+
 function normaliseResult(result) {
   if (!Array.isArray(result)) {
     return [{ shape: result, name: "output" }];
@@ -46,6 +65,7 @@ function buildMeshes(result) {
   }));
 }
 
+// ─── Message handler ──────────────────────────────────────────────────────────
 
 self.onmessage = async ({ data }) => {
   const { type = "step" } = data;
@@ -54,7 +74,12 @@ self.onmessage = async ({ data }) => {
     await init();
 
     const { default: main } = await import("./model.js");
-    const result = main(replicad, data.svgString ?? null);
+    const result = main(replicad, {
+      spec: data.spec ?? null,
+      svgPaths: data.svgPaths ?? null,
+      opCache,
+      opHash,
+    });
 
     if (type === "mesh") {
       const meshes = buildMeshes(result);
