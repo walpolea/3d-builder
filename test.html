@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: monospace; background: #1e1e1e; color: #d4d4d4; padding: 20px; font-size: 13px; }
+  h1 { color: #ce9178; margin-bottom: 4px; font-size: 16px; }
+  .subtitle { color: #6a9955; margin-bottom: 16px; font-size: 12px; }
+  textarea {
+    width: 100%; height: 130px; background: #2d2d2d; color: #9cdcfe;
+    border: 1px solid #444; border-radius: 4px; padding: 10px;
+    font-family: monospace; font-size: 12px; resize: vertical;
+  }
+  .controls { display: flex; gap: 10px; margin: 10px 0; align-items: center; flex-wrap: wrap; }
+  button {
+    background: #0e639c; color: white; border: none; padding: 6px 16px;
+    border-radius: 4px; cursor: pointer; font-size: 12px;
+  }
+  button:hover { background: #1177bb; }
+  button.secondary { background: #3a3a3a; }
+  button.secondary:hover { background: #555; }
+  label { color: #9cdcfe; font-size: 12px; display: flex; align-items: center; gap: 6px; cursor: pointer; }
+  .path-block { margin-top: 16px; border: 1px solid #3a3a3a; border-radius: 6px; overflow: hidden; }
+  .path-header {
+    background: #2d2d2d; padding: 8px 12px; display: flex;
+    justify-content: space-between; align-items: center;
+    border-bottom: 1px solid #3a3a3a;
+  }
+  .path-title { color: #dcdcaa; font-weight: bold; }
+  .path-meta { color: #808080; font-size: 11px; }
+  pre {
+    background: #1a1a1a; padding: 12px; overflow-x: auto;
+    font-size: 11px; line-height: 1.6; max-height: 300px; overflow-y: auto;
+    white-space: pre-wrap; word-break: break-all;
+  }
+  .copy-btn { font-size: 11px; padding: 3px 10px; }
+  .copyall-btn { font-size: 12px; }
+  .warning { background: #3a3000; color: #f0c040; padding: 6px 10px; font-size: 11px; border-top: 1px solid #3a3a3a; }
+  .stats { color: #808080; font-size: 11px; margin-top: 8px; }
+  #output-area { margin-top: 4px; }
+  .kw { color: #569cd6; }
+  .fn { color: #dcdcaa; }
+  .num { color: #b5cea8; }
+  .str { color: #ce9178; }
+  .empty { color: #808080; padding: 20px; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>SVG → replicad Converter</h1>
+<p class="subtitle">// Paste a full SVG or just a path `d` attribute string below</p>
+
+<textarea id="svgInput" placeholder='Paste full <svg>...</svg> or just a path d="..." value here'></textarea>
+
+<div class="controls">
+  <button onclick="convert()">▶ Convert</button>
+  <button class="secondary copyall-btn" onclick="copyAll()">Copy All Output</button>
+  <label><input type="checkbox" id="flipY" checked> Flip Y axis</label>
+  <label>Prefix: <input id="varPrefix" value="shape" style="width:70px;background:#2d2d2d;color:#9cdcfe;border:1px solid #444;padding:2px 6px;border-radius:3px;font-family:monospace"></label>
+  <span class="stats" id="stats"></span>
+</div>
+
+<div id="output-area"><div class="empty">Output will appear here</div></div>
+
+<script>
+// ─── Core converter ───────────────────────────────────────────────────────────
+
+function parseSVGPathData(d) {
+  const cmds = [];
+  const re = /([MmLlHhVvCcSsQqTtAaZz])([^MmLlHhVvCcSsQqTtAaZz]*)/g;
+  let m;
+  while ((m = re.exec(d)) !== null) {
+    const args = m[2].trim().split(/[\s,]+/).filter(Boolean).map(Number);
+    cmds.push({ type: m[1], args });
+  }
+  return cmds;
+}
+
+function chunk(arr, size) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+
+function fmt(n) { return parseFloat(n.toFixed(4)); }
+
+function reflect(cpx, cpy, px, py) { return [2*px - cpx, 2*py - cpy]; }
+
+function svgPathToReplicad(d, { flipY = true, varName = "shape" } = {}) {
+  const cmds = parseSVGPathData(d);
+  let cx = 0, cy = 0, sx = 0, sy = 0, lastCtrl = null;
+  const lines = [], warnings = [];
+  let started = false, didClose = false;
+
+  const fy = v => flipY ? -v : v;
+  const pt = (x, y) => `[${fmt(x)}, ${fmt(fy(y))}]`;
+
+  for (const { type, args } of cmds) {
+    const isRel = type === type.toLowerCase() && type.toUpperCase() !== 'Z';
+    const ox = cx, oy = cy;
+
+    switch (type.toUpperCase()) {
+      case 'M': {
+        const pairs = chunk(args, 2);
+        for (let i = 0; i < pairs.length; i++) {
+          let [x, y] = pairs[i];
+          if (isRel) { x += ox; y += oy; }
+          if (i === 0) {
+            if (!started) {
+              lines.push(`let ${varName} = draw(${pt(x, y)})`);
+              started = true;
+            } else {
+              lines.push(`  .movePointerTo(${pt(x, y)})`);
+            }
+            sx = x; sy = y;
+          } else {
+            lines.push(`  .lineTo(${pt(x, y)})`);
+          }
+          cx = x; cy = y;
+        }
+        lastCtrl = null;
+        break;
+      }
+      case 'L': {
+        for (let [x, y] of chunk(args, 2)) {
+          if (isRel) { x += ox; y += oy; }
+          lines.push(`  .lineTo(${pt(x, y)})`);
+          cx = x; cy = y;
+        }
+        lastCtrl = null; break;
+      }
+      case 'H': {
+        for (let x of args) {
+          if (isRel) x += ox;
+          lines.push(`  .lineTo(${pt(x, cy)})`);
+          cx = x;
+        }
+        lastCtrl = null; break;
+      }
+      case 'V': {
+        for (let y of args) {
+          if (isRel) y += oy;
+          lines.push(`  .lineTo(${pt(cx, y)})`);
+          cy = y;
+        }
+        lastCtrl = null; break;
+      }
+      case 'C': {
+        for (let [x1, y1, x2, y2, x, y] of chunk(args, 6)) {
+          if (isRel) { x1+=ox; y1+=oy; x2+=ox; y2+=oy; x+=ox; y+=oy; }
+          lines.push(`  .cubicBezierCurveTo(${pt(x, y)}, ${pt(x1, y1)}, ${pt(x2, y2)})`);
+          lastCtrl = { x: x2, y: y2, type: 'C' };
+          cx = x; cy = y;
+        }
+        break;
+      }
+      case 'S': {
+        for (let [x2, y2, x, y] of chunk(args, 4)) {
+          if (isRel) { x2+=ox; y2+=oy; x+=ox; y+=oy; }
+          const [x1, y1] = (lastCtrl?.type === 'C' || lastCtrl?.type === 'S')
+            ? reflect(lastCtrl.x, lastCtrl.y, cx, cy) : [cx, cy];
+          lines.push(`  .cubicBezierCurveTo(${pt(x, y)}, ${pt(x1, y1)}, ${pt(x2, y2)})`);
+          lastCtrl = { x: x2, y: y2, type: 'S' };
+          cx = x; cy = y;
+        }
+        break;
+      }
+      case 'Q': {
+        for (let [x1, y1, x, y] of chunk(args, 4)) {
+          if (isRel) { x1+=ox; y1+=oy; x+=ox; y+=oy; }
+          lines.push(`  .quadraticBezierCurveTo(${pt(x, y)}, ${pt(x1, y1)})`);
+          lastCtrl = { x: x1, y: y1, type: 'Q' };
+          cx = x; cy = y;
+        }
+        break;
+      }
+      case 'T': {
+        for (let [x, y] of chunk(args, 2)) {
+          if (isRel) { x+=ox; y+=oy; }
+          const [x1, y1] = (lastCtrl?.type === 'Q' || lastCtrl?.type === 'T')
+            ? reflect(lastCtrl.x, lastCtrl.y, cx, cy) : [cx, cy];
+          lines.push(`  .quadraticBezierCurveTo(${pt(x, y)}, ${pt(x1, y1)})`);
+          lastCtrl = { x: x1, y: y1, type: 'T' };
+          cx = x; cy = y;
+        }
+        break;
+      }
+      case 'A': {
+        for (let [rx, ry, rot, largeArc, sweep, x, y] of chunk(args, 7)) {
+          if (isRel) { x+=ox; y+=oy; }
+          const longAxis = !!largeArc;
+          const sweepFlag = flipY ? !sweep : !!sweep;
+          lines.push(`  .ellipseTo(${pt(x, y)}, ${fmt(rx)}, ${fmt(ry)}, ${fmt(rot)}, ${longAxis}, ${sweepFlag})`);
+          lastCtrl = null; cx = x; cy = y;
+        }
+        break;
+      }
+      case 'Z': {
+        lines.push(`  .close()`);
+        didClose = true;
+        cx = sx; cy = sy;
+        lastCtrl = null;
+        break;
+      }
+      default:
+        warnings.push(`Unsupported command: ${type}`);
+    }
+  }
+
+  if (!didClose) lines.push(`  .done()`);
+  return { code: lines.join('\n'), warnings };
+}
+
+// ─── SVG parser ───────────────────────────────────────────────────────────────
+
+function extractPathsFromSVG(input) {
+  input = input.trim();
+
+  // If it's just a raw d= string (no < >), treat as single path
+  if (!input.startsWith('<')) {
+    return [{ d: input, id: null, attrs: {} }];
+  }
+
+  // Parse as DOM
+  const parser = new DOMParser();
+  const doc = parser.parseFromString(input, 'image/svg+xml');
+  const parseErr = doc.querySelector('parsererror');
+  if (parseErr) throw new Error('SVG parse error: ' + parseErr.textContent.slice(0, 100));
+
+  const paths = [];
+  doc.querySelectorAll('path').forEach((el, i) => {
+    const d = el.getAttribute('d');
+    if (!d) return;
+    const attrs = {};
+    for (const attr of el.attributes) attrs[attr.name] = attr.value;
+    paths.push({ d, id: el.id || el.getAttribute('data-name') || null, attrs, index: i });
+  });
+
+  return paths;
+}
+
+// ─── UI ───────────────────────────────────────────────────────────────────────
+
+let lastAllCode = '';
+
+function convert() {
+  const input = document.getElementById('svgInput').value.trim();
+  const flipY = document.getElementById('flipY').checked;
+  const prefix = document.getElementById('varPrefix').value.trim() || 'shape';
+  const out = document.getElementById('output-area');
+  const stats = document.getElementById('stats');
+
+  if (!input) { out.innerHTML = '<div class="empty">Nothing to convert</div>'; return; }
+
+  let paths;
+  try {
+    paths = extractPathsFromSVG(input);
+  } catch(e) {
+    out.innerHTML = `<div class="warning" style="margin:0;border-radius:6px">⚠ ${e.message}</div>`;
+    return;
+  }
+
+  if (!paths.length) {
+    out.innerHTML = '<div class="empty">No &lt;path&gt; elements found in SVG</div>';
+    return;
+  }
+
+  const allCodeParts = [];
+  let html = '';
+
+  paths.forEach((p, i) => {
+    const varName = paths.length === 1 ? prefix : `${prefix}${i + 1}`;
+    let result;
+    try {
+      result = svgPathToReplicad(p.d, { flipY, varName });
+    } catch(e) {
+      result = { code: `// ERROR: ${e.message}`, warnings: [] };
+    }
+
+    allCodeParts.push(result.code);
+
+    const cmds = parseSVGPathData(p.d);
+    const cmdCounts = {};
+    cmds.forEach(c => { const k = c.type.toUpperCase(); cmdCounts[k] = (cmdCounts[k]||0)+1; });
+    const cmdSummary = Object.entries(cmdCounts).map(([k,v]) => `${k}×${v}`).join(' ');
+
+    const label = p.id ? `#${p.id}` : `Path ${i+1}`;
+    const highlighted = syntaxHighlight(result.code);
+
+    html += `
+      <div class="path-block">
+        <div class="path-header">
+          <span class="path-title">${varName}</span>
+          <span class="path-meta">${label} &nbsp;|&nbsp; ${cmds.length} commands: ${cmdSummary}</span>
+          <button class="copy-btn" onclick="copyBlock(this)">Copy</button>
+        </div>
+        ${result.warnings.map(w => `<div class="warning">⚠ ${w}</div>`).join('')}
+        <pre data-code="${escAttr(result.code)}">${highlighted}</pre>
+      </div>`;
+  });
+
+  lastAllCode = allCodeParts.join('\n\n');
+  out.innerHTML = html;
+  stats.textContent = `${paths.length} path${paths.length>1?'s':''} converted`;
+}
+
+function copyBlock(btn) {
+  const pre = btn.closest('.path-block').querySelector('pre');
+  navigator.clipboard.writeText(pre.dataset.code);
+  btn.textContent = 'Copied!';
+  setTimeout(() => btn.textContent = 'Copy', 1500);
+}
+
+function copyAll() {
+  if (!lastAllCode) return;
+  navigator.clipboard.writeText(lastAllCode);
+  const btn = document.querySelector('.copyall-btn');
+  btn.textContent = 'Copied!';
+  setTimeout(() => btn.textContent = 'Copy All Output', 1500);
+}
+
+function escAttr(s) { return s.replace(/"/g, '&quot;'); }
+
+function syntaxHighlight(code) {
+  return code
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/\b(let|const|true|false)\b/g, '<span class="kw">$1</span>')
+    .replace(/\.(lineTo|cubicBezierCurveTo|quadraticBezierCurveTo|ellipseTo|movePointerTo|close|done|draw)\b/g,
+      '.<span class="fn">$1</span>')
+    .replace(/\bdraw\(/g, '<span class="fn">draw</span>(')
+    .replace(/-?\d+\.?\d*/g, '<span class="num">$&</span>');
+}
+
+// ─── Pre-load the example SVG ─────────────────────────────────────────────────
+document.getElementById('svgInput').value =
+`<svg id="a" xmlns="http://www.w3.org/2000/svg" width="470.27mm" height="219.54mm" viewBox="0 0 1333.05 622.32"><path d="M737.87,230.4c-34.18,34.18-85.26,42.39-131.39,25.74-3.27-1.18-6.24,2.31-4.6,5.37,17.31,32.21,27.61,68.75,28.86,107.58,4.52,139.51-109.53,255.24-249.09,252.69-133.03-2.43-240.11-111.03-240.11-244.63,0-41.83,10.49-81.21,29-115.64,1.64-3.06-1.33-6.55-4.59-5.37-46.13,16.65-97.22,8.44-131.39-25.74C-14.31,181.53-10.08,98.08,44,43.99,98.08-10.09,181.54-14.31,230.41,34.56c32.99,32.99,41.79,81.73,27.39,126.57-1.06,3.31,2.51,6.16,5.51,4.42,36.11-21.03,78.1-33.07,122.91-33.07s86.79,12.04,122.91,33.07c3,1.75,6.57-1.11,5.51-4.42-14.4-44.84-5.61-93.58,27.38-126.57,48.88-48.87,132.33-44.65,186.42,9.43,54.08,54.09,58.3,137.54,9.43,186.41Z" fill="#fff" stroke="#231f20" stroke-miterlimit="10"/><path d="M1314.04,267.27c-18.57,18.57-46.33,23.04-71.4,13.99-1.78-.64-3.39,1.26-2.5,2.92,9.4,17.5,15,37.36,15.68,58.46,2.45,75.81-59.52,138.7-135.36,137.31-72.29-1.32-130.48-60.33-130.48-132.93,0-22.73,5.7-44.13,15.76-62.84.89-1.66-.72-3.56-2.5-2.92-25.07,9.05-52.83,4.59-71.4-13.99-26.56-26.56-24.26-71.9,5.13-101.3,29.39-29.39,74.74-31.68,101.3-5.12,17.93,17.93,22.71,44.41,14.88,68.78-.58,1.8,1.37,3.35,3,2.4,19.63-11.43,42.44-17.97,66.79-17.97s47.16,6.54,66.79,17.97c1.63.95,3.57-.6,3-2.4-7.82-24.37-3.05-50.85,14.88-68.78,26.56-26.56,71.91-24.26,101.3,5.12,29.39,29.39,31.68,74.74,5.12,101.3Z" fill="#fff" stroke="#231f20" stroke-miterlimit="10"/></svg>`;
+
+convert();
+</script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+{
+  "name": "3d-frame-builder",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "dependencies": {
+    "@vitejs/plugin-vue": "^6.0.4",
+    "dxf": "^5.3.1",
+    "replicad": "^0.20.5",
+    "replicad-decorate": "^0.1.2",
+    "replicad-opencascadejs": "^0.20.2",
+    "three": "^0.172.0",
+    "vue": "^3.5.28"
+  },
+  "devDependencies": {
+    "vite": "^6.2.0"
+  }
+}
