@@ -29,12 +29,14 @@ const sketchStates = ref({});
 const objectStates = ref({});
 const derivedShapes = computed(() =>
   operations.value
-    .filter((op) => op.type === 'cut' || op.type === 'scale')
+    .filter((op) => op.type === 'cut' || op.type === 'scale' || op.type === 'duplicate')
     .map((op) => ({ id: op.id }))
 );
 const loading = ref(false);
 const status = ref("Building model…");
 const statusError = ref(false);
+const tolerance = ref(0.1);
+const angularTolerance = ref(12);
 
 // --- Three.js ---
 let renderer, scene, camera, controls, animId;
@@ -127,6 +129,7 @@ function getWorker() {
   if (!worker) {
     worker = new WorkerFactory();
     worker.onmessage = ({ data }) => {
+      if (data.type === 'progress') return;
       const res = workerResolve;
       const rej = workerReject;
       workerResolve = null;
@@ -160,7 +163,7 @@ function flushWorkerQueue() {
 }
 
 function runWorker(payload) {
-  const fullPayload = { ...payload, spec: JSON.parse(JSON.stringify(spec.value)), svgPaths: svgPaths.value ? JSON.parse(JSON.stringify(svgPaths.value)) : null };
+  const fullPayload = { ...payload, spec: JSON.parse(JSON.stringify(spec.value)), svgPaths: svgPaths.value ? JSON.parse(JSON.stringify(svgPaths.value)) : null, tolerance: tolerance.value, angularTolerance: angularTolerance.value };
   return new Promise((resolve, reject) => {
     if (!workerBusy) {
       workerResolve = resolve;
@@ -181,7 +184,7 @@ async function buildPreview(statusMsg = "Building model…") {
   try {
     const data = await runWorker({ type: "mesh" });
 
-    // Remove old meshes
+    // Only swap out meshes on success — keeps last good render on error
     parts.value.forEach((p) => {
       const mesh = toRaw(p.mesh3d);
       scene.remove(mesh);
@@ -195,11 +198,10 @@ async function buildPreview(statusMsg = "Building model…") {
     });
 
     applyObjectStates();
-    fitCamera();
+    if (parts.value.length > 0) fitCamera();
     setStatus("");
   } catch (e) {
-    if (e.message === 'superseded') return;
-    console.error("[buildPreview] error:", e.message);
+    if (e.message === 'superseded' || e.message === 'cancelled') return;
     setStatus(e.message, true);
   } finally {
     loading.value = false;
@@ -212,14 +214,23 @@ function toggleVisibility(index) {
   part.mesh3d.visible = part.visible;
 }
 
+function toggleAll(visible) {
+  parts.value.forEach((part) => {
+    part.visible = visible;
+    part.mesh3d.visible = visible;
+  });
+}
+
 async function downloadPart(index) {
   const name = parts.value[index].name;
   setStatus(`Exporting ${name}.stl…`);
   loading.value = true;
   try {
     const data = await runWorker({ type: "stl-single", index });
-    triggerDownload(data.buffer, `${data.name}.stl`, "model/stl");
-    setStatus(`${data.name}.stl downloaded.`);
+    const prefix = projectName.value ? `${projectName.value}-` : '';
+    const filename = `${prefix}${data.name}.stl`;
+    triggerDownload(data.buffer, filename, "model/stl");
+    setStatus(`${filename} downloaded.`);
   } catch (e) {
     setStatus(e.message, true);
   } finally {
@@ -253,6 +264,10 @@ function triggerDownload(buffer, filename, mime) {
 function setStatus(msg, isError = false) {
   status.value = msg;
   statusError.value = isError;
+}
+
+function clearCache() {
+  runWorker({ type: 'clear-cache' }).catch(() => {});
 }
 
 // --- Shape preview lines ---
@@ -295,7 +310,13 @@ function onSvgLoaded({ name, content }) {
   });
   shapes.value = updated;
 
+  clearCache();
   buildPreview(`Building SVG frame: ${name}…`);
+}
+
+function onProjectOpened() {
+  clearCache();
+  buildPreview('Loading project…');
 }
 
 // Apply object positions without rebuilding
@@ -315,6 +336,8 @@ watch(spec, () => {
   clearTimeout(rebuildTimer);
   rebuildTimer = setTimeout(() => buildPreview(), 600);
 }, { deep: true });
+
+watch([tolerance, angularTolerance], () => buildPreview());
 
 // --- Lifecycle ---
 onMounted(() => {
@@ -368,12 +391,14 @@ onBeforeUnmount(() => {
           @update:operations="operations = $event"
           @update:svgPaths="svgPaths = $event"
           @update:projectName="projectName = $event"
+          @project-opened="onProjectOpened"
         />
         <LayersPanel
           :parts="parts"
           :loading="loading"
           :object-states="objectStates"
           @toggle-visibility="toggleVisibility"
+          @toggle-all="toggleAll"
           @download-part="downloadPart"
           @update:objectStates="objectStates = $event"
         />
@@ -384,9 +409,12 @@ onBeforeUnmount(() => {
     </div>
 
     <Toolbar
+      v-model:tolerance="tolerance"
+      v-model:angularTolerance="angularTolerance"
       :status="status"
       :status-error="statusError"
       :loading="loading"
+      @rebuild="buildPreview()"
       @download-step="downloadAll('step')"
       @download-stl="downloadAll('stl')"
     />

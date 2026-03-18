@@ -1,5 +1,5 @@
 <script setup>
-import { ref } from 'vue';
+import { ref, computed } from 'vue';
 
 const props = defineProps({
   parts: {
@@ -14,7 +14,9 @@ const props = defineProps({
   },
 });
 
-const emit = defineEmits(['toggle-visibility', 'download-part', 'update:objectStates']);
+const emit = defineEmits(['toggle-visibility', 'toggle-all', 'download-part', 'update:objectStates']);
+
+const allVisible = computed(() => props.parts.every(p => p.visible));
 
 function getState(name) {
   return props.objectStates[name] ?? { x: 0, y: 0, z: 0 };
@@ -35,7 +37,13 @@ function toggleExpand(name) {
 
 <template>
   <div class="layers-panel">
-    <div class="layers-header">Objects</div>
+    <div class="layers-header">
+      Objects
+      <div class="header-actions">
+        <button class="header-btn" title="Show all" @click="$emit('toggle-all', true)">Show all</button>
+        <button class="header-btn" title="Hide all" @click="$emit('toggle-all', false)">Hide all</button>
+      </div>
+    </div>
     <ul class="layers-list">
       <li
         v-for="(part, i) in parts"
@@ -92,13 +100,40 @@ function toggleExpand(name) {
 }
 
 .layers-header {
-  padding: 0.6rem 0.875rem;
+  padding: 0.4rem 0.875rem;
   font-size: 0.7rem;
   font-weight: 600;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: #666;
   border-bottom: 1px solid #2a2a2a;
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.header-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 0.25rem;
+}
+
+.header-btn {
+  background: none;
+  border: 1px solid #333;
+  color: #555;
+  font-size: 0.65rem;
+  padding: 0.15rem 0.4rem;
+  border-radius: 3px;
+  cursor: pointer;
+  letter-spacing: 0;
+  text-transform: none;
+  font-weight: 400;
+}
+
+.header-btn:hover {
+  color: #aaa;
+  border-color: #555;
 }
 
 .layers-list {

@@ -8,7 +8,7 @@ const props = defineProps({
   projectName: { type: String, default: 'project' },
 });
 
-const emit = defineEmits(['update:shapes', 'update:operations', 'update:svgPaths', 'update:projectName']);
+const emit = defineEmits(['update:shapes', 'update:operations', 'update:svgPaths', 'update:projectName', 'project-opened']);
 
 const open = ref(false);
 const text = ref('');
@@ -66,6 +66,7 @@ function openProject(e) {
   reader.onload = (ev) => {
     text.value = ev.target.result;
     onInput();
+    emit('project-opened');
   };
   reader.readAsText(file);
   e.target.value = '';
